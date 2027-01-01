@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overlay Text</title>
+<style>
+  :root { --ink: #18211d; --muted: #5d6862; --line: #dde2df; --stage: #ecefed; --accent: #14684a; color-scheme: light; accent-color: var(--accent); }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) 300px; font: 14px/1.4 system-ui, sans-serif; color: var(--ink); background: #fff; }
+
+  .stage { display: flex; flex-direction: column; min-height: 0; background: var(--stage); }
+  .toolbar { display: grid; place-items: center; min-height: 64px; padding: 12px; }
+  .toolbar div { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; }
+  #cropHint { margin-right: 8px; }
+  .view { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; padding: 0 24px 24px; }
+  canvas { display: block; max-width: 100%; max-height: 100%; box-shadow: 0 2px 12px #18211d26; }
+  canvas.cropping { cursor: crosshair; touch-action: none; }
+  .empty { width: min(420px, 100%); padding: 56px 24px; text-align: center; border: 2px dashed #a9b3ad; border-radius: 12px; cursor: pointer; }
+  .empty:hover, .dragging .empty { border-color: var(--accent); background: #fff; }
+  .empty strong { display: block; font-size: 18px; margin-bottom: 4px; }
+  .empty span { color: var(--muted); }
+
+  .panel { display: flex; flex-direction: column; gap: 22px; padding: 24px; overflow-y: auto; border-left: 1px solid var(--line); }
+  .field { display: grid; gap: 8px; font-weight: 500; }
+  .row { display: flex; align-items: center; justify-content: space-between; }
+  output { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+  input[type=text] { width: 100%; padding: 10px 12px; font: inherit; font-size: 16px; font-weight: 400; color: inherit; border: 1px solid #aab4ae; border-radius: 8px; }
+  input[type=color] { width: 48px; height: 32px; padding: 2px; background: #fff; border: 1px solid #aab4ae; border-radius: 8px; cursor: pointer; }
+  input[type=range] { width: 100%; margin: 0; }
+
+  button { min-height: 40px; padding: 0 14px; font: inherit; font-weight: 500; color: var(--ink); background: #fff; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: #87938c; }
+  button.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
+  button.primary:hover:not(:disabled) { background: #0e5139; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  :focus-visible, #file:focus-visible + .empty { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .actions { display: grid; gap: 8px; margin-top: auto; }
+  #error { margin: 0; color: #a32020; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+  @media (max-width: 720px) {
+    body { height: auto; grid-template-columns: minmax(0, 1fr); }
+    .stage { height: 60dvh; }
+    .wide { display: none; }
+    .view { padding: 0 16px 16px; }
+    .panel { border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<main class="stage">
+  <div class="toolbar">
+    <div id="editTools" hidden>
+      <button id="rotateLeft" aria-label="Rotate left">↺ <span class="wide">Rotate left</span></button>
+      <button id="rotateRight" aria-label="Rotate right">↻ <span class="wide">Rotate right</span></button>
+      <button id="crop">Crop</button>
+      <button id="reset" disabled>Reset</button>
+    </div>
+    <div id="cropTools" hidden>
+      <span id="cropHint" role="status"></span>
+      <button id="cropCancel">Cancel</button>
+      <button id="cropApply" class="primary">Apply</button>
+    </div>
+  </div>
+  <div class="view">
+    <input type="file" id="file" class="sr" accept="image/*" aria-label="Choose an image">
+    <label class="empty" id="empty" for="file"><strong>Choose an image</strong><span>or drop one here</span></label>
+    <canvas id="canvas" hidden></canvas>
+  </div>
+</main>
+
+<aside class="panel">
+  <label class="field">Text <input type="text" id="text" value="Sample text" dir="auto"></label>
+  <label class="row field" style="display:flex">Color <input type="color" id="color" value="#ffffff"></label>
+  <label class="field"><span class="row">Opacity <output id="opacityOut"></output></span><input type="range" id="opacity" min="0" max="100" value="30" data-unit="%"></label>
+  <label class="field"><span class="row">Size <output id="sizeOut"></output></span><input type="range" id="size" min="1" max="20" value="4" data-unit="%"></label>
+  <label class="field"><span class="row">Spacing <output id="spacingOut"></output></span><input type="range" id="spacing" min="10" max="400" value="120" data-unit="%"></label>
+  <label class="field"><span class="row">Angle <output id="angleOut"></output></span><input type="range" id="angle" min="-90" max="90" value="-30" data-unit="°"></label>
+  <div class="actions">
+    <p id="error" role="alert" hidden></p>
+    <button id="save" class="primary" disabled>Save image</button>
+    <button id="change" hidden>Choose another image</button>
+  </div>
+</aside>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('canvas');
+const ctx = canvas.getContext('2d');
+const sliders = ['opacity', 'size', 'spacing', 'angle'];
+
+let original = null;   // the image as opened
+let image = null;      // the image after rotating and cropping, without text
+let fileName = 'image';
+let cropping = false;
+let selection = null;  // crop area in image pixels: { x, y, w, h }
+let dragStart = null;
+
+/* ---------- Drawing ---------- */
+
+function draw() {
+  for (const id of sliders) $(id + 'Out').value = $(id).value + $(id).dataset.unit;
+  if (!image) return;
+  // Assigning a canvas size clears it, so only do it when the size changes.
+  if (canvas.width !== image.width) canvas.width = image.width;
+  if (canvas.height !== image.height) canvas.height = image.height;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(image, 0, 0);
+  drawText();
+  if (cropping) drawSelection();
+}
+
+function drawText() {
+  const text = $('text').value.trim();
+  if (!text) return;
+  const { width, height } = canvas;
+  const diagonal = Math.hypot(width, height);
+  // Size is relative to the image, so it looks alike on small and large photos.
+  const fontSize = Math.max(8, diagonal * $('size').value / 100);
+  const gap = fontSize * $('spacing').value / 100;
+
+  ctx.save();
+  ctx.font = `bold ${fontSize}px system-ui, sans-serif`;
+  ctx.fillStyle = $('color').value;
+  ctx.globalAlpha = $('opacity').value / 100;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.translate(width / 2, height / 2);
+  ctx.rotate($('angle').value * Math.PI / 180);
+
+  const stepX = ctx.measureText(text).width + gap;
+  const stepY = fontSize + gap;
+  // Half the diagonal covers the whole image at any angle.
+  const rows = Math.ceil(diagonal / 2 / stepY);
+  const cols = Math.ceil(diagonal / 2 / stepX) + 1;
+  for (let r = -rows; r <= rows; r++) {
+    const shift = r % 2 ? stepX / 2 : 0; // stagger alternate rows
+    for (let c = -cols; c <= cols; c++) ctx.fillText(text, c * stepX + shift, r * stepY);
+  }
+  ctx.restore();
+}
+
+function drawSelection() {
+  const { width, height } = canvas;
+  const s = selection;
+  ctx.save();
+  ctx.fillStyle = 'rgba(0, 0, 0, .55)';
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  if (s) ctx.rect(s.x, s.y, s.w, s.h);
+  ctx.fill('evenodd');
+  if (s) {
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2 * width / canvas.getBoundingClientRect().width; // 2px on screen
+    ctx.strokeRect(s.x, s.y, s.w, s.h);
+  }
+  ctx.restore();
+}
+
+/* ---------- Opening and saving ---------- */
+
+function showError(message) {
+  $('error').textContent = message;
+  $('error').hidden = !message;
+}
+
+function openFile(file) {
+  if (!file) return;
+  showError('');
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(url);
+    original = img;
+    fileName = file.name.replace(/\.[^.]+$/, '');
+    $('empty').hidden = true;
+    canvas.hidden = $('change').hidden = false;
+    setCropping(false);
+    setImage(img);
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    showError('That file could not be opened as an image.');
+  };
+  img.src = url;
+}
+
+$('file').addEventListener('change', () => {
+  openFile($('file').files[0]);
+  $('file').value = ''; // lets the same file be chosen again
+});
+$('change').addEventListener('click', () => $('file').click());
+
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
+addEventListener('drop', e => {
+  e.preventDefault();
+  document.body.classList.remove('dragging');
+  openFile(e.dataTransfer.files[0]);
+});
+
+$('save').addEventListener('click', () => {
+  showError('');
+  canvas.toBlob(blob => {
+    if (!blob) return showError('The image could not be saved. It may be too large.');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = fileName + '-overlay.png';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }, 'image/png');
+});
+
+/* ---------- Rotate and crop ---------- */
+
+function setImage(next) {
+  image = next;
+  $('reset').disabled = image === original;
+  draw();
+}
+
+function newCanvas(width, height) {
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = height;
+  return c;
+}
+
+function rotate(direction) {
+  const c = newCanvas(image.height, image.width);
+  const cx = c.getContext('2d');
+  cx.translate(c.width / 2, c.height / 2);
+  cx.rotate(direction * Math.PI / 2);
+  cx.drawImage(image, -image.width / 2, -image.height / 2);
+  setImage(c);
+}
+
+function setCropping(on) {
+  cropping = on;
+  selection = dragStart = null;
+  canvas.classList.toggle('cropping', on);
+  $('editTools').hidden = on;
+  $('cropTools').hidden = !on;
+  $('save').disabled = on; // never save the crop shading
+  updateCropTools();
+  draw();
+}
+
+function updateCropTools() {
+  const s = selection;
+  $('cropApply').disabled = !s || s.w < 1 || s.h < 1;
+  $('cropHint').textContent = s ? `${s.w} × ${s.h} px` : 'Drag to select an area';
+}
+
+function pointerPosition(e) {
+  const box = canvas.getBoundingClientRect();
+  const clamp = (v, max) => Math.round(Math.min(Math.max(v, 0), max));
+  return {
+    x: clamp((e.clientX - box.left) * canvas.width / box.width, canvas.width),
+    y: clamp((e.clientY - box.top) * canvas.height / box.height, canvas.height),
+  };
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (!cropping || e.button !== 0) return;
+  canvas.setPointerCapture(e.pointerId);
+  dragStart = pointerPosition(e);
+});
+canvas.addEventListener('pointermove', e => {
+  if (!dragStart) return;
+  const p = pointerPosition(e);
+  selection = {
+    x: Math.min(p.x, dragStart.x),
+    y: Math.min(p.y, dragStart.y),
+    w: Math.abs(p.x - dragStart.x),
+    h: Math.abs(p.y - dragStart.y),
+  };
+  updateCropTools();
+  draw();
+});
+for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, () => { dragStart = null; });
+
+$('rotateLeft').addEventListener('click', () => rotate(-1));
+$('rotateRight').addEventListener('click', () => rotate(1));
+$('reset').addEventListener('click', () => setImage(original));
+$('crop').addEventListener('click', () => setCropping(true));
+$('cropCancel').addEventListener('click', () => setCropping(false));
+$('cropApply').addEventListener('click', () => {
+  const { x, y, w, h } = selection;
+  const c = newCanvas(w, h);
+  c.getContext('2d').drawImage(image, x, y, w, h, 0, 0, w, h);
+  setCropping(false);
+  setImage(c);
+});
+addEventListener('keydown', e => { if (e.key === 'Escape' && cropping) setCropping(false); });
+
+for (const id of ['text', 'color', ...sliders]) $(id).addEventListener('input', draw);
+draw();
+</script>
+</body>
+</html>
